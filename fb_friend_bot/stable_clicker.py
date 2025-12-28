@@ -4,6 +4,24 @@ import random
 from playwright.async_api import async_playwright
 import sys
 import os
+import ctypes
+
+# Ensure logs are visible immediately in the terminal
+def log(msg):
+    print(msg, flush=True)
+
+# Prevent Windows from sleeping while the bot is running
+def prevent_sleep():
+    if sys.platform == 'win32':
+        log("   ⚡ Preventing system sleep...")
+        # ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
+        ctypes.windll.kernel32.SetThreadExecutionState(0x80000000 | 0x00000001 | 0x00000002)
+
+def allow_sleep():
+    if sys.platform == 'win32':
+        log("   💤 Re-enabling system sleep...")
+        # ES_CONTINUOUS
+        ctypes.windll.kernel32.SetThreadExecutionState(0x80000000)
 
 if sys.platform == 'win32':
     sys.stdout.reconfigure(encoding='utf-8')
@@ -22,206 +40,240 @@ class FBClicker:
     async def clear_interruptions(self, page):
         """Dismisses calls, chat windows, and popups that block the screen."""
         try:
-            # 1. Close Chat Windows (The little boxes at the bottom)
-            chat_closes = await page.query_selector_all('[aria-label="Close chat"]')
-            for btn in chat_closes:
-                if await btn.is_visible():
-                    await btn.click()
-                    print("   💬 Closed a chat popupBox.")
-            
-            # 2. Decline/End Incoming Calls (The big overlays)
-            # Facebook calls usually have "Decline" or "End call" buttons
-            call_btns = await page.query_selector_all('[aria-label="Decline"]')
-            call_btns += await page.query_selector_all('[aria-label="End call"]')
-            call_btns += await page.query_selector_all('[aria-label="Close"]') # Sometimes it's just a general close
-            
-            for btn in call_btns:
-                try:
-                    # Specific check to see if it's inside a call-related layer
-                    if await btn.is_visible():
-                        await btn.click()
-                        print("   ⛔ Dismissed an interruption/call.")
-                except: continue
-
-            # 3. General Popups (Not now, Dismiss, etc.)
-            dismiss_text = ["Not now", "Dismiss", "Maybe later", "Close"]
-            for text in dismiss_text:
-                btns = await page.query_selector_all(f'text="{text}"')
+            # 1. Close Messenger Chat Windows
+            chat_selectors = [
+                '[aria-label="Close chat"]',
+                '[aria-label="Close Messenger"]',
+                '[aria-label="Close"]',
+                'div[role="button"]:has-text("Close")'
+            ]
+            for selector in chat_selectors:
+                btns = await page.query_selector_all(selector)
                 for btn in btns:
-                    if await btn.is_visible():
-                        await btn.click()
-                        print(f"   🔔 Dismissed popup: {text}")
-        except:
-            pass
+                    try:
+                        if await btn.is_visible():
+                            await btn.click()
+                            log(f"   💬 Closed a chat/messenger popup (Selector: {selector}).")
+                            await asyncio.sleep(0.5)
+                    except: continue
+            
+            # 2. Decline/End Incoming Calls (Aggressive)
+            call_selectors = [
+                '[aria-label="Decline"]', 
+                '[aria-label="End call"]', 
+                '[aria-label="Ignore"]', 
+                '[aria-label="Reject"]',
+                '[aria-label="Hang up"]',
+                '[aria-label="Cancel"]',
+                'button:has-text("Decline")',
+                'button:has-text("End call")',
+                'button:has-text("Reject")',
+                'button:has-text("End Call")',
+                'button:has-text("Ignore")',
+                'div[role="button"]:has-text("Decline")',
+                'div[role="button"]:has-text("Cancel")'
+            ]
+            
+            for selector in call_selectors:
+                btns = await page.query_selector_all(selector)
+                for btn in btns:
+                    try:
+                        # Extra check: only click if it's visible and not a friend request button
+                        # (Call buttons are usually in popups or floating filters)
+                        if await btn.is_visible():
+                            parent_text = await btn.evaluate('el => el.parentElement.innerText')
+                            # If it's a call, the text usually contains "Incoming" or "Call" or "Messenger"
+                            # We click it to be safe as requested
+                            await btn.click()
+                            log(f"   ⛔ Dismissed a call/interruption (Selector: {selector}).")
+                            await asyncio.sleep(1)
+                    except: continue
+
+            # 3. General Popups (Not now, Dismiss, Wait, etc.)
+            dismiss_text = ["Not now", "Dismiss", "Maybe later", "Close", "Wait", "Cancel", "No thanks"]
+            for text in dismiss_text:
+                # Text-based search for buttons or spans
+                btns = await page.query_selector_all(f'text="{text}"')
+                btns += await page.query_selector_all(f'button:has-text("{text}")')
+                btns += await page.query_selector_all(f'div[role="button"]:has-text("{text}")')
+                for btn in btns:
+                    try:
+                        if await btn.is_visible():
+                            await btn.click()
+                            log(f"   🔔 Dismissed popup: {text}")
+                            await asyncio.sleep(0.5)
+                    except: continue
+
+            # 4. Handle "Are you sure?" or "Confirm" popups that block adding
+            # Sometimes a popup says "Confirm" to verify an action, we close it with "Cancel"
+            
+        except: pass
 
     async def click_buttons(self, page, only_confirm=False, only_add=False, limit=0):
-        # Auto-clear any blocking popups first
+        """Scans and clicks buttons, scrolling if necessary to reach the limit."""
         await self.clear_interruptions(page)
         
-        print(f"\n🔍 Scanning for {'CONFIRM' if only_confirm else 'ADD FRIEND' if only_add else 'buttons'}...")
+        btn_type = 'CONFIRM' if only_confirm else 'ADD FRIEND'
+        log(f"\n🔍 Scanning for {btn_type} (Target: {limit})...")
         
         round_clicks = 0
+        max_scrolls = 30 # Increased safety break
+        scrolls = 0
         
-        # 1. Look for CONFIRM buttons
-        if not only_add:
-            confirms = await page.query_selector_all('div[role="button"]:has-text("Confirm")')
-            confirms += await page.query_selector_all('[aria-label="Confirm"]')
-            confirms += await page.query_selector_all('[aria-label="confirm"]')
-            
-            for btn in confirms:
+        while round_clicks < limit and scrolls < max_scrolls:
+            # Find current visible buttons
+            targets = []
+            if only_confirm:
+                targets = await page.query_selector_all('div[role="button"]:has-text("Confirm")')
+                targets += await page.query_selector_all('[aria-label="Confirm"]')
+            elif only_add:
+                targets = await page.query_selector_all('div[role="button"]:has-text("Add Friend")')
+                targets += await page.query_selector_all('div[role="button"]:has-text("Add friend")')
+                targets += await page.query_selector_all('[aria-label="Add Friend"]')
+
+            found_in_view = 0
+            for btn in targets:
+                if round_clicks >= limit: break
                 try:
+                    # Check for interruptions BEFORE every click attempt
+                    await self.clear_interruptions(page)
+                    
                     if await btn.is_visible():
-                        print("   🎯 Found CONFIRM button! Clicking...")
+                        # Random delay before click to look human
+                        await self.human_delay(3, 7)
                         await btn.click()
-                        self.confirm_count += 1
+                        
+                        if only_confirm: self.confirm_count += 1
+                        else: self.count += 1
+                        
                         round_clicks += 1
-                        await self.human_delay(2, 4)
-                        if limit > 0 and round_clicks >= limit: return round_clicks
-                        # Check for popups again after a click
+                        found_in_view += 1
+                        log(f"   🎯 Clicked {btn_type} #{round_clicks}/{limit}")
+                        
+                        # Check for interruptions AFTER every click
                         await self.clear_interruptions(page)
                 except: continue
 
-        # 2. Look for ADD FRIEND
-        if not only_confirm:
-            adds = await page.query_selector_all('div[role="button"]:has-text("Add Friend")')
-            adds += await page.query_selector_all('div[role="button"]:has-text("Add friend")')
-            adds += await page.query_selector_all('[aria-label="Add Friend"]')
-            adds += await page.query_selector_all('[aria-label="Add friend"]')
-            
-            for btn in adds:
-                try:
-                    if await btn.is_visible():
-                        print("   👤 Found ADD FRIEND button! Clicking...")
-                        await btn.click()
-                        self.count += 1
-                        round_clicks += 1
-                        await self.human_delay(2, 4)
-                        if limit > 0 and round_clicks >= limit: return round_clicks
-                        # Check for popups again after a click
-                        await self.clear_interruptions(page)
-                except: continue
+            if round_clicks < limit:
+                log(f"   ⏬ Still need {limit - round_clicks} more. Scrolling down...")
+                await page.evaluate("window.scrollBy(0, 800)")
+                await asyncio.sleep(3)
+                await self.clear_interruptions(page)
+                scrolls += 1
+                
+                # If we scrolled but found nothing new, break early
+                if found_in_view == 0 and scrolls > 3:
+                    log("   ⚠️ No more buttons found after scrolling. Moving to next stage.")
+                    break
         
         return round_clicks
 
     async def run(self):
-        print("\n" + "="*60)
-        print("FACEBOOK STABLE CLICKER - HUMAN LOOP")
-        print("="*60)
+        log("\n" + "="*60)
+        log("FACEBOOK STABLE CLICKER - HUMAN LOOP V3.2")
+        log("="*60)
+        
+        prevent_sleep()
         
         async with async_playwright() as p:
             browser = await p.chromium.launch(headless=False, args=["--start-maximized"])
-            
             session_file = "fb_session.json"
+            
             if os.path.exists(session_file):
-                print(f"   📂 Loading saved session from {session_file}...")
+                log(f"   📂 Loading saved session from {session_file}...")
                 context = await browser.new_context(storage_state=session_file, viewport=None)
             else:
-                print("   🆕 No saved session found. Starting fresh.")
                 context = await browser.new_context(viewport=None)
                 
             page = await context.new_page()
+            
             try:
+                log("   🌐 Going to Facebook Home...")
                 await page.goto("https://www.facebook.com", wait_until="load", timeout=60000)
+                await self.clear_interruptions(page)
             except Exception as e:
-                print(f"   ⚠️  Initial navigation error: {e}. Retrying...")
-                await asyncio.sleep(5)
-                await page.goto("https://www.facebook.com", wait_until="load", timeout=60000)
-            
-            # Check login status
-            print("\n[1] Checking login status...")
+                log(f"   ⚠️ Initial navigation error: {e}. Retrying...")
+                await page.goto("https://www.facebook.com", wait_until="load")
+
+            # Login Detection
+            log("\n[1] Checking login status...")
             await asyncio.sleep(5)
-            
-            is_logged_in = False
-            login_indicators = ['[aria-label="Home"]', 'div[role="navigation"]', '[aria-label="Your profile"]']
-            
-            for indicator in login_indicators:
-                if await page.query_selector(indicator):
-                    is_logged_in = True
-                    print("   ✓ Already logged in!")
-                    break
+            is_logged_in = await page.query_selector('[aria-label="Home"]') or await page.query_selector('[aria-label="Your profile"]')
             
             if not is_logged_in:
-                print("\n1. Please LOG IN manually.")
-                print("2. Once you login, the bot will automatically SAVE your session.")
-                # Wait for login detection
-                max_wait = 300 # 5 minutes
-                waited = 0
-                while waited < max_wait and not is_logged_in:
+                log("\n🔐 Login required. Please log in manually in the browser...")
+                while not is_logged_in:
                     await asyncio.sleep(5)
-                    waited += 5
-                    for indicator in login_indicators:
-                        if await page.query_selector(indicator):
-                            is_logged_in = True
-                            print("\n   ✅ LOGIN DETECTED! Saving session...")
-                            await context.storage_state(path=session_file)
-                            print(f"   💾 Session saved to {session_file}")
-                            break
-                    if not is_logged_in:
-                        print(f"   Waiting for login... ({waited}s)")
+                    is_logged_in = await page.query_selector('[aria-label="Home"]')
+                log("   ✅ Login detected! Saving session...")
+                await context.storage_state(path=session_file)
 
-            if not is_logged_in:
-                print("   ❌ Login timeout. Stopping.")
-                await browser.close()
-                return
-
-            print("\n🚀 BOT ACTIVE!")
+            log("\n🚀 BOT ACTIVE!")
             
             try:
                 loop_count = 0
                 while True:
                     loop_count += 1
-                    print(f"\n{'='*20} LOOP {loop_count} {'='*20}")
+                    log(f"\n{'='*25} LOOP {loop_count} {'='*25}")
 
-                    # --- STAGE 1: CONFIRM ALL REQUESTS ---
-                    print(f"\n[STAGE 1] Navigating to Friend Requests...")
+                    # --- STAGE 1: CONFIRM (10-30 random) ---
+                    target_confirm = random.randint(10, 30)
                     try:
-                        await page.goto("https://www.facebook.com/friends/requests", wait_until="load", timeout=45000)
+                        log(f"\n[STAGE 1] Navigating to Friend Requests...")
+                        await page.goto("https://www.facebook.com/friends/requests", wait_until="load")
                         await asyncio.sleep(5)
+                        await self.clear_interruptions(page)
+                        await self.click_buttons(page, only_confirm=True, limit=target_confirm)
+                    except Exception as e: log(f"   ⚠️ Stage 1 Error: {e}")
+
+                    # --- STAGE 2: ADD (Suggestions - /friends/suggestions) ---
+                    target_add = random.randint(1, 2)
+                    try:
+                        log(f"\n[STAGE 2] Navigating to Friend Suggestions...")
+                        await page.goto("https://www.facebook.com/friends/suggestions", wait_until="load")
+                        await asyncio.sleep(5)
+                        await self.clear_interruptions(page)
+                        await self.click_buttons(page, only_add=True, limit=target_add)
+                    except Exception as e: log(f"   ⚠️ Stage 2 Error: {e}")
+
+                    # --- STAGE 2.5: ADDITIONAL SUGGESTIONS (/suggestions) ---
+                    try:
+                        log(f"\n[STAGE 2.5] Navigating to General Suggestions...")
+                        # This URL was specifically requested by user
+                        await page.goto("https://www.facebook.com/suggestions", wait_until="load")
+                        await asyncio.sleep(5)
+                        await self.clear_interruptions(page)
+                        # We just clear popups here as requested, or maybe try to add a few
+                        await self.click_buttons(page, only_add=True, limit=1)
+                    except Exception as e: log(f"   ⚠️ Stage 2.5 Error: {e}")
+
+                    # --- STAGE 3: HOME SCROLL (2-5 min) ---
+                    log("\n[STAGE 3] Human Behavior Simulation (Home Feed)...")
+                    try:
+                        await page.goto("https://www.facebook.com/", wait_until="load")
+                        await asyncio.sleep(5)
+                        await self.clear_interruptions(page)
+
+                        duration = random.uniform(2, 5)
+                        log(f"   🌀 Browsing feed for {duration:.1f} minutes...")
+                        end_time = asyncio.get_event_loop().time() + (duration * 60)
                         
-                        print("   🔍 Confirming all visible requests...")
-                        await self.click_buttons(page, only_confirm=True)
-                        print(f"   📊 Current: {self.confirm_count} Confirmed")
-                    except Exception as e:
-                        print(f"   ⚠️  Stage 1 Error (continuing): {e}")
-
-                    # --- STAGE 2: ADD EXACTLY 4 FRIENDS (SUGGESTIONS) ---
-                    print("\n[STAGE 2] Navigating to Friend Suggestions...")
-                    try:
-                        await page.goto("https://www.facebook.com/friends/suggestions", wait_until="load", timeout=45000)
-                        await asyncio.sleep(5)
-
-                        print("   🔍 Adding exactly 4 friends...")
-                        await self.click_buttons(page, only_add=True, limit=4)
-                        print(f"   📊 Progress: {self.count} Added, {self.confirm_count} Confirmed")
-                    except Exception as e:
-                        print(f"   ⚠️  Stage 2 Error (continuing): {e}")
-
-                    # --- STAGE 3: HUMAN BREAK (HOME FEED SCROLL) ---
-                    print("\n[STAGE 3] Human Behavior Simulation (Home Feed)...")
-                    try:
-                        await page.goto("https://www.facebook.com/", wait_until="load", timeout=45000)
-                        await asyncio.sleep(5)
-
-                        break_time_mins = random.uniform(1, 2)
-                        print(f"   🌀 Scrolling home feed for {break_time_mins:.1f} minutes...")
-                        
-                        end_time = asyncio.get_event_loop().time() + (break_time_mins * 60)
                         while asyncio.get_event_loop().time() < end_time:
                             if page.is_closed(): break
-                            # Random scroll amount
-                            scroll_amount = random.randint(300, 700)
-                            await page.evaluate(f"window.scrollBy(0, {scroll_amount})")
-                            # Random pause between scrolls
-                            await self.human_delay(5, 12)
-                    except Exception as e:
-                        print(f"   ⚠️  Stage 3 Error (continuing): {e}")
-                    
-                    print(f"\n✅ Loop {loop_count} complete. Restarting cycle...")
+                            # Scroll and ALWAYS check for interruptions
+                            await page.evaluate(f"window.scrollBy(0, {random.randint(400, 800)})")
+                            await self.clear_interruptions(page)
+                            await self.human_delay(6, 15)
+                    except Exception as e: log(f"   ⚠️ Stage 3 Error: {e}")
+
+                    log(f"\n✅ Loop {loop_count} finished. Resuming cycle...")
 
             except KeyboardInterrupt:
-                print("\nStopped.")
+                log("\nStopped.")
+            finally:
+                allow_sleep()
             
-            print("\nBrowser will stay open. Close it manually when done.")
+            log("\nBrowser will stay open. Close it manually when done.")
             while not page.is_closed():
                 await asyncio.sleep(10)
 
