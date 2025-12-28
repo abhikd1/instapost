@@ -29,6 +29,11 @@ if sys.platform == 'win32':
 
 class FBClicker:
     def __init__(self, config_path="fb_config.json"):
+        if not os.path.exists(config_path):
+            # Try looking in the script's directory
+            script_dir = os.path.dirname(os.path.abspath(__file__))
+            config_path = os.path.join(script_dir, "fb_config.json")
+            
         with open(config_path, "r") as f:
             self.config = json.load(f)
         self.count = 0
@@ -52,6 +57,11 @@ class FBClicker:
                 for btn in btns:
                     try:
                         if await btn.is_visible():
+                            # SAFETY CHECK: Never click "Cancel Request"
+                            inner_text = await btn.evaluate('el => el.innerText')
+                            if "Cancel Request" in inner_text or "Friend Request Sent" in inner_text:
+                                continue
+                            
                             await btn.click()
                             log(f"   💬 Closed a chat/messenger popup (Selector: {selector}).")
                             await asyncio.sleep(0.5)
@@ -64,14 +74,12 @@ class FBClicker:
                 '[aria-label="Ignore"]', 
                 '[aria-label="Reject"]',
                 '[aria-label="Hang up"]',
-                '[aria-label="Cancel"]',
                 'button:has-text("Decline")',
                 'button:has-text("End call")',
                 'button:has-text("Reject")',
                 'button:has-text("End Call")',
                 'button:has-text("Ignore")',
-                'div[role="button"]:has-text("Decline")',
-                'div[role="button"]:has-text("Cancel")'
+                'div[role="button"]:has-text("Decline")'
             ]
             
             for selector in call_selectors:
@@ -79,34 +87,56 @@ class FBClicker:
                 for btn in btns:
                     try:
                         # Extra check: only click if it's visible and not a friend request button
-                        # (Call buttons are usually in popups or floating filters)
                         if await btn.is_visible():
-                            parent_text = await btn.evaluate('el => el.parentElement.innerText')
-                            # If it's a call, the text usually contains "Incoming" or "Call" or "Messenger"
-                            # We click it to be safe as requested
+                            inner_text = await btn.evaluate('el => el.innerText')
+                            if "Cancel Request" in inner_text or "Friend Request Sent" in inner_text:
+                                continue
+
                             await btn.click()
                             log(f"   ⛔ Dismissed a call/interruption (Selector: {selector}).")
                             await asyncio.sleep(1)
                     except: continue
 
             # 3. General Popups (Not now, Dismiss, Wait, etc.)
-            dismiss_text = ["Not now", "Dismiss", "Maybe later", "Close", "Wait", "Cancel", "No thanks"]
+            # Specifically exclude "Cancel" unless it's a generic popup
+            dismiss_text = ["Not now", "Dismiss", "Maybe later", "Close", "Wait", "No thanks"]
             for text in dismiss_text:
-                # Text-based search for buttons or spans
                 btns = await page.query_selector_all(f'text="{text}"')
                 btns += await page.query_selector_all(f'button:has-text("{text}")')
                 btns += await page.query_selector_all(f'div[role="button"]:has-text("{text}")')
                 for btn in btns:
                     try:
                         if await btn.is_visible():
+                            inner_text = await btn.evaluate('el => el.innerText')
+                            if "Cancel Request" in inner_text or "Friend Request Sent" in inner_text:
+                                continue
+
                             await btn.click()
                             log(f"   🔔 Dismissed popup: {text}")
                             await asyncio.sleep(0.5)
                     except: continue
 
-            # 4. Handle "Are you sure?" or "Confirm" popups that block adding
-            # Sometimes a popup says "Confirm" to verify an action, we close it with "Cancel"
-            
+            # Handle "Cancel" button ONLY if it's not a "Cancel Request" button
+            cancel_btns = await page.query_selector_all('text="Cancel"')
+            cancel_btns += await page.query_selector_all('button:has-text("Cancel")')
+            cancel_btns += await page.query_selector_all('div[role="button"]:has-text("Cancel")')
+            for btn in cancel_btns:
+                try:
+                    if await btn.is_visible():
+                        btn_text = await btn.evaluate('el => el.innerText')
+                        # EXCLUDE "Cancel Request" or anything that looks like a friend request action
+                        if "Cancel Request" not in btn_text and btn_text.strip().lower() == "cancel":
+                            # Check if it's inside a dialog or popup (Messenger/Call)
+                            # Buttons in Facebook dialogs usually have a specific container
+                            is_in_dialog = await btn.evaluate('''el => {
+                                const parent = el.closest('[role="dialog"], [role="menu"], .fbMessengerCallPopup');
+                                return !!parent;
+                            }''')
+                            if is_in_dialog:
+                                await btn.click()
+                                log("   🔔 Dismissed specific 'Cancel' popup.")
+                                await asyncio.sleep(0.5)
+                except: continue
         except: pass
 
     async def click_buttons(self, page, only_confirm=False, only_add=False, limit=0):
@@ -139,6 +169,12 @@ class FBClicker:
                     await self.clear_interruptions(page)
                     
                     if await btn.is_visible():
+                        # Verify the button is NOT "Cancel Request" or "Friend Request Sent" already
+                        btn_text = await btn.evaluate('el => el.innerText')
+                        if "Cancel Request" in btn_text or "Friend Request Sent" in btn_text:
+                            log(f"   ⏭️ Skipping already sent request button.")
+                            continue
+
                         # Random delay before click to look human
                         await self.human_delay(3, 7)
                         await btn.click()
@@ -149,6 +185,12 @@ class FBClicker:
                         round_clicks += 1
                         found_in_view += 1
                         log(f"   🎯 Clicked {btn_type} #{round_clicks}/{limit}")
+                        
+                        # Verify if the text changed to "Cancel Request" or "Friend Request Sent"
+                        await asyncio.sleep(2)
+                        new_text = await btn.evaluate('el => el.innerText')
+                        if "Cancel Request" in new_text or "Friend Request Sent" in new_text:
+                            log(f"   ✅ Request successfully verified (Text: {new_text.strip()})")
                         
                         # Check for interruptions AFTER every click
                         await self.clear_interruptions(page)
@@ -178,6 +220,9 @@ class FBClicker:
         async with async_playwright() as p:
             browser = await p.chromium.launch(headless=False, args=["--start-maximized"])
             session_file = "fb_session.json"
+            if not os.path.exists(session_file):
+                script_dir = os.path.dirname(os.path.abspath(__file__))
+                session_file = os.path.join(script_dir, "fb_session.json")
             
             if os.path.exists(session_file):
                 log(f"   📂 Loading saved session from {session_file}...")
@@ -216,8 +261,8 @@ class FBClicker:
                     loop_count += 1
                     log(f"\n{'='*25} LOOP {loop_count} {'='*25}")
 
-                    # --- STAGE 1: CONFIRM (10-30 random) ---
-                    target_confirm = random.randint(10, 30)
+                    # --- STAGE 1: CONFIRM (5-15 random) ---
+                    target_confirm = random.randint(15,25)
                     try:
                         log(f"\n[STAGE 1] Navigating to Friend Requests...")
                         await page.goto("https://www.facebook.com/friends/requests", wait_until="load")
@@ -227,7 +272,7 @@ class FBClicker:
                     except Exception as e: log(f"   ⚠️ Stage 1 Error: {e}")
 
                     # --- STAGE 2: ADD (Suggestions - /friends/suggestions) ---
-                    target_add = random.randint(1, 2)
+                    target_add = random.randint(0, 2)
                     try:
                         log(f"\n[STAGE 2] Navigating to Friend Suggestions...")
                         await page.goto("https://www.facebook.com/friends/suggestions", wait_until="load")
@@ -237,15 +282,7 @@ class FBClicker:
                     except Exception as e: log(f"   ⚠️ Stage 2 Error: {e}")
 
                     # --- STAGE 2.5: ADDITIONAL SUGGESTIONS (/suggestions) ---
-                    try:
-                        log(f"\n[STAGE 2.5] Navigating to General Suggestions...")
-                        # This URL was specifically requested by user
-                        await page.goto("https://www.facebook.com/suggestions", wait_until="load")
-                        await asyncio.sleep(5)
-                        await self.clear_interruptions(page)
-                        # We just clear popups here as requested, or maybe try to add a few
-                        await self.click_buttons(page, only_add=True, limit=1)
-                    except Exception as e: log(f"   ⚠️ Stage 2.5 Error: {e}")
+                    # REMOVED Stage 2.5 to avoid "Content not available" errors.
 
                     # --- STAGE 3: HOME SCROLL (2-5 min) ---
                     log("\n[STAGE 3] Human Behavior Simulation (Home Feed)...")
