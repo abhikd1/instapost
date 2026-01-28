@@ -35,7 +35,8 @@ except ImportError:
 # Load Configuration
 def load_config():
     try:
-        with open('config.json', 'r', encoding='utf-8') as f:
+        config_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'config.json')
+        with open(config_path, 'r', encoding='utf-8') as f:
             return json.load(f)
     except FileNotFoundError:
         print("Error: config.json not found.")
@@ -58,8 +59,9 @@ def get_next_video():
 
     # ALWAYS reload history from file to get latest data
     posted_files = []
-    if os.path.exists('history.log'):
-        with open('history.log', 'r', encoding='utf-8') as f:
+    history_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'history.log')
+    if os.path.exists(history_path):
+        with open(history_path, 'r', encoding='utf-8') as f:
             posted_files = [line.strip() for line in f.readlines() if line.strip()]
 
     files = [f for f in os.listdir(VIDEO_FOLDER) if f.endswith('.mp4')]
@@ -69,7 +71,7 @@ def get_next_video():
             return os.path.join(VIDEO_FOLDER, file), file
     return None, None
 
-SESSION_FILE = "session.json"
+SESSION_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "session.json")
 
 def login_to_instagram():
     cl = Client()
@@ -171,7 +173,8 @@ def post_single_reel():
         print(f"SUCCESS! Reel Posted (Reels Tab Only). Media ID: {media.pk}")
         
         # Save History IMMEDIATELY
-        with open('history.log', 'a', encoding='utf-8') as f:
+        history_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'history.log')
+        with open(history_path, 'a', encoding='utf-8') as f:
             f.write(f"{video_filename}\n")
         upload_success = True
         
